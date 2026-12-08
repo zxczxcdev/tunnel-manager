@@ -1,16 +1,18 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
-import { Bookmark, Globe, Layers, Loader2, X } from 'lucide-react';
+import { Bookmark, Globe, Layers, Loader2, ShieldOff, X } from 'lucide-react';
 import { api } from './api/client';
+import { EradicateModal } from './components/EradicateModal';
 import { HeaderStats } from './components/HeaderStats';
 import { LivePortsTable } from './components/LivePortsTable';
 import { LogDrawer } from './components/LogDrawer';
 import { SavedProjectsView } from './components/SavedProjectsView';
 import { SettingsModal } from './components/SettingsModal';
+import { StartupWatchdogsView } from './components/StartupWatchdogsView';
 import { TunnelsView } from './components/TunnelsView';
 import type { EnrichedRoute, PortEntry, SavedProject, SavedProjectStatus, SystemSnapshot } from './types';
 
-type ActiveTab = 'ports' | 'projects' | 'tunnels';
+type ActiveTab = 'ports' | 'projects' | 'tunnels' | 'autostarts';
 
 export const App: React.FC = () => {
   const [snapshot, setSnapshot] = useState<SystemSnapshot | null>(null);
@@ -25,6 +27,7 @@ export const App: React.FC = () => {
   const [logTarget, setLogTarget] = useState<{ streamId: string; title: string } | null>(null);
   const [qrModal, setQrModal] = useState<{ url: string; title: string } | null>(null);
   const [editingProject, setEditingProject] = useState<SavedProject | null>(null);
+  const [eradicateTarget, setEradicateTarget] = useState<PortEntry | null>(null);
   const [routeModal, setRouteModal] = useState<{
     hostname: string;
     path: string;
@@ -292,6 +295,7 @@ export const App: React.FC = () => {
       <HeaderStats
         stats={snapshot.stats}
         connectors={snapshot.connectors}
+        telegram={snapshot.settings.telegram}
         connectedSSE={connectedSSE}
         lastUpdated={lastUpdated}
         searchQuery={searchQuery}
@@ -362,6 +366,19 @@ export const App: React.FC = () => {
             <Globe className="w-4 h-4" aria-hidden="true" />
             <span>Cloudflare Tunnels ({snapshot.routes.length})</span>
           </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('autostarts')}
+            className={`cursor-pointer inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold transition-colors ${
+              activeTab === 'autostarts'
+                ? 'bg-slate-100 text-slate-950'
+                : 'bg-[#1B2336] text-slate-300 hover:bg-slate-800 border border-slate-800'
+            }`}
+          >
+            <ShieldOff className="w-4 h-4 text-orange-400" aria-hidden="true" />
+            <span>Tự Khởi Chạy &amp; Watchdogs</span>
+          </button>
         </div>
 
         {activeTab === 'ports' && (
@@ -382,6 +399,7 @@ export const App: React.FC = () => {
               })
             }
             onKillPort={handleKillPort}
+            onEradicateProject={(entry) => setEradicateTarget(entry)}
             onOpenOS={(action, path) =>
               api.openInOS(action, path).catch((err) => showNotice('error', String(err)))
             }
@@ -427,6 +445,14 @@ export const App: React.FC = () => {
             }
             onShowQR={(url, title) => setQrModal({ url, title })}
             onViewTunnelLog={(streamId, title) => setLogTarget({ streamId, title })}
+          />
+        )}
+
+        {activeTab === 'autostarts' && (
+          <StartupWatchdogsView
+            searchQuery={searchQuery}
+            onNotice={showNotice}
+            onChanged={refreshManual}
           />
         )}
       </main>
@@ -698,6 +724,12 @@ export const App: React.FC = () => {
         streamId={logTarget?.streamId ?? null}
         title={logTarget?.title ?? ''}
         onClose={() => setLogTarget(null)}
+      />
+
+      <EradicateModal
+        entry={eradicateTarget}
+        onClose={() => setEradicateTarget(null)}
+        onCompleted={refreshManual}
       />
     </div>
   );

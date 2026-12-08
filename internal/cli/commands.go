@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -20,6 +21,7 @@ import (
 
 	"golang.org/x/sys/windows"
 
+	"tunnel-manager/internal/eradicate"
 	"tunnel-manager/internal/project"
 	"tunnel-manager/internal/server"
 	"tunnel-manager/internal/store"
@@ -72,12 +74,17 @@ func Run(args []string) int {
 
 	case "ls", "ports", "status", "ps":
 		showAll := false
-		for _, a := range args[1:] {
+		sortBy := "port"
+		for i := 1; i < len(args); i++ {
+			a := args[i]
 			if a == "-a" || a == "--all" {
 				showAll = true
+			} else if (a == "-s" || a == "--sort") && i+1 < len(args) {
+				sortBy = strings.ToLower(args[i+1])
+				i++
 			}
 		}
-		return cmdListPorts(st, baseURL, showAll)
+		return cmdListPorts(st, baseURL, showAll, sortBy)
 
 	case "share":
 		if len(args) < 2 {
@@ -123,6 +130,15 @@ func Run(args []string) int {
 	case "daemon", "serve":
 		return cmdDaemon(st, baseURL, args[1:])
 
+	case "telegram", "tg":
+		return cmdTelegram(baseURL, args[1:])
+
+	case "startup", "watchdogs", "autostarts":
+		return cmdListStartup(baseURL)
+
+	case "nuke", "eradicate":
+		return cmdNukePort(st, baseURL, args[1:])
+
 	case "help", "-h", "--help":
 		printHelp(baseURL)
 		return 0
@@ -134,11 +150,23 @@ func Run(args []string) int {
 	}
 }
 
-func cmdListPorts(st *store.Store, baseURL string, showAll bool) int {
+func cmdListPorts(st *store.Store, baseURL string, showAll bool, sortBy string) int {
 	snap, err := getSnapshotFast(st, baseURL)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%sLỗi đọc trạng thái hệ thống:%s %v\n", cRed, cReset, err)
 		return 1
+	}
+
+	ports := append([]project.PortEntry(nil), snap.Ports...)
+	if sortBy == "name" || sortBy == "project" {
+		sort.SliceStable(ports, func(i, j int) bool {
+			li := strings.ToLower(ports[i].ProjectName)
+			lj := strings.ToLower(ports[j].ProjectName)
+			if li != lj {
+				return li < lj
+			}
+			return ports[i].Port < ports[j].Port
+		})
 	}
 
 	fmt.Printf("\n%s%sTUNNEL MANAGER%s  %sDev Ports: %d · Public Tunnels: %d · Conflicts: %d · Offline Routes: %d%s\n",
@@ -150,7 +178,7 @@ func cmdListPorts(st *store.Store, baseURL string, showAll bool) int {
 	fmt.Println(strings.Repeat("─", 118))
 
 	shown := 0
-	for _, pe := range snap.Ports {
+	for _, pe := range ports {
 		if !showAll && pe.Category != project.CategoryDev {
 			continue
 		}
@@ -559,6 +587,235 @@ func cmdDaemon(st *store.Store, baseURL string, args []string) int {
 	}
 }
 
+func cmdTelegram(baseURL string, args []string) int {
+	if err := ensureDaemonRunning(baseURL); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		return 1
+	}
+	sub := "status"
+	if len(args) > 0 {
+		sub = strings.ToLower(args[0])
+	}
+	switch sub {
+	case "setup":
+		if len(args) < 3 {
+			fmt.Fprintln(os.Stderr, "Cách dùng: tm telegram setup <bot_token> <chat_id>")
+			return 1
+		}
+		tok := args[1]
+		chatID := args[2]
+		if err := daemonJSON(baseURL, http.MethodPost, "/api/settings/telegram", map[string]any{
+			"enabled":              true,
+			"botToken":             tok,
+			"chatId":               chatID,
+			"alertOnPortConflict":  true,
+			"alertOnOfflineOrigin": true,
+			"alertOnRecovery":      true,
+		}, nil, 6*time.Second); err != nil {
+			fmt.Fprintf(os.Stderr, "%sLỗi lưu cấu hình Telegram:%s %v\n", cRed, cReset, err)
+			return 1
+		}
+		if err := daemonJSON(baseURL, http.MethodPost, "/api/settings/telegram/test", map[string]any{}, nil, 12*time.Second); err != nil {
+			fmt.Fprintf(os.Stderr, "%sĐã lưu cấu hình nhưng gửi tin nhắn thử thất bại:%s %v\n", cYellow, cReset, err)
+			return 1
+		}
+		fmt.Printf("%sĐã bật cảnh báo Telegram và gửi tin nhắn thử thành công!%s\n", cGreen, cReset)
+		return 0
+
+	case "test":
+		if err := daemonJSON(baseURL, http.MethodPost, "/api/settings/telegram/test", map[string]any{}, nil, 12*time.Second); err != nil {
+			fmt.Fprintf(os.Stderr, "%sGửi tin nhắn thử thất bại:%s %v\n", cRed, cReset, err)
+			return 1
+		}
+		fmt.Printf("%sĐã gửi tin nhắn thử tới Telegram thành công!%s\n", cGreen, cReset)
+		return 0
+
+	case "on", "off":
+		snap, err := fetchDaemonSnapshot(baseURL)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			return 1
+		}
+		enable := sub == "on"
+		tg := snap.Settings.Telegram
+		if err := daemonJSON(baseURL, http.MethodPost, "/api/settings/telegram", map[string]any{
+			"enabled":              enable,
+			"chatId":               tg.ChatID,
+			"alertOnPortConflict":  tg.AlertOnPortConflict,
+			"alertOnOfflineOrigin": tg.AlertOnOfflineOrigin,
+			"alertOnRecovery":      tg.AlertOnRecovery,
+		}, nil, 6*time.Second); err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			return 1
+		}
+		fmt.Printf("%sĐã %s cảnh báo Telegram.%s\n", cGreen, map[bool]string{true: "bật", false: "tắt"}[enable], cReset)
+		return 0
+
+	default:
+		snap, err := fetchDaemonSnapshot(baseURL)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			return 1
+		}
+		tg := snap.Settings.Telegram
+		fmt.Printf("Telegram Alert: enabled=%v · hasToken=%v · chatId=%q\n", tg.Enabled, tg.HasBotToken, tg.ChatID)
+		fmt.Println("Cách dùng: tm telegram <setup <bot_token> <chat_id> | test | on | off>")
+		return 0
+	}
+}
+
+func cmdListStartup(baseURL string) int {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+
+	var items []eradicate.PersistenceItem
+	if isDaemonHealthy(baseURL) {
+		if err := daemonJSON(baseURL, http.MethodGet, "/api/eradicate/all", nil, &items, 8*time.Second); err != nil {
+			fmt.Fprintf(os.Stderr, "%sLỗi quét tự khởi chạy:%s %v\n", cRed, cReset, err)
+			return 1
+		}
+	} else {
+		var err error
+		items, err = eradicate.ScanAllMachinePersistence(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%sLỗi:%s %v\n", cRed, cReset, err)
+			return 1
+		}
+	}
+
+	fmt.Printf("\n%s%sCÁC CƠ CHẾ TỰ KHỞI CHẠY & WATCHDOG ĐANG HOẠT ĐỘNG (%d mục)%s\n", cBold, cOrange, len(items), cReset)
+	fmt.Println(strings.Repeat("─", 118))
+	fmt.Printf("%s%-18s %-34s %s%s\n", cBold, "LOẠI", "TÊN / PID / TASK", "LỆNH / SCRIPT MỤC TIÊU", cReset)
+	fmt.Println(strings.Repeat("─", 118))
+	for _, it := range items {
+		kindCol := cCyan
+		switch it.Kind {
+		case eradicate.KindWatchdogProcess:
+			kindCol = cOrange
+		case eradicate.KindStartupFile:
+			kindCol = cYellow
+		case eradicate.KindScheduledTask:
+			kindCol = cGreen
+		}
+		fmt.Printf("%s%-18s%s %-34s %s\n",
+			kindCol, it.Kind, cReset,
+			truncate(it.Name, 33),
+			truncate(it.Command, 64),
+		)
+	}
+	fmt.Println(strings.Repeat("─", 118))
+	fmt.Printf("Gợi ý: Dùng %stm nuke <port>%s để quét riêng mọi mắt xích tự khởi chạy của một dự án, hoặc mở Web UI (%stm%s) để tắt từng mục.\n\n",
+		cBold, cReset, cBold, cReset)
+	return 0
+}
+
+func cmdNukePort(st *store.Store, baseURL string, args []string) int {
+	if len(args) < 1 {
+		fmt.Fprintln(os.Stderr, "Cách dùng: tm nuke <port> [--yes]")
+		return 1
+	}
+	port, err := strconv.Atoi(args[0])
+	if err != nil || port <= 0 {
+		fmt.Fprintf(os.Stderr, "Port không hợp lệ: %s\n", args[0])
+		return 1
+	}
+	autoYes := false
+	for _, a := range args[1:] {
+		if a == "-y" || a == "--yes" {
+			autoYes = true
+		}
+	}
+
+	if err := ensureDaemonRunning(baseURL); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		return 1
+	}
+	snap, err := fetchDaemonSnapshot(baseURL)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		return 1
+	}
+
+	var targetEntry *project.PortEntry
+	for i := range snap.Ports {
+		if snap.Ports[i].Port == port {
+			targetEntry = &snap.Ports[i]
+			break
+		}
+	}
+	if targetEntry == nil {
+		fmt.Fprintf(os.Stderr, "%sKhông tìm thấy tiến trình nào đang lắng nghe trên Port %d.%s (Dùng `tm startup` để xem các task/startup đang cài trên máy)\n", cYellow, port, cReset)
+		return 1
+	}
+
+	var hostnames []string
+	for _, t := range targetEntry.Tunnels {
+		if t.Hostname != "" {
+			hostnames = append(hostnames, t.Hostname)
+		}
+	}
+	tq := eradicate.TargetQuery{
+		Port:        targetEntry.Port,
+		PID:         targetEntry.PID,
+		WorkingDir:  targetEntry.WorkingDir,
+		ProjectRoot: targetEntry.ProjectRoot,
+		ProjectName: targetEntry.ProjectName,
+		Hostnames:   hostnames,
+	}
+
+	var scanResp struct {
+		Items []eradicate.PersistenceItem `json:"items"`
+	}
+	if err := daemonJSON(baseURL, http.MethodPost, "/api/eradicate/scan", tq, &scanResp, 10*time.Second); err != nil {
+		fmt.Fprintf(os.Stderr, "%sLỗi quét mắt xích tự khởi chạy:%s %v\n", cRed, cReset, err)
+		return 1
+	}
+
+	fmt.Printf("\n%s%sKẾT QUẢ QUÉT TẬN GỐC CHO PORT :%d — %s%s (%s)\n",
+		cBold, cOrange, port, targetEntry.ProjectName, cReset, targetEntry.WorkingDir)
+	fmt.Println(strings.Repeat("─", 114))
+	for idx, it := range scanResp.Items {
+		fmt.Printf("  %s[%d] %-18s%s %s%s%s\n", cCyan, idx+1, it.Kind, cReset, cBold, it.Name, cReset)
+		fmt.Printf("      • Lệnh/Đích : %s\n", truncate(it.Command, 92))
+		if it.MatchReason != "" {
+			fmt.Printf("      • Lý do khớp: %s  →  %s%s%s\n", it.MatchReason, cYellow, it.ActionLabel, cReset)
+		}
+	}
+	fmt.Println(strings.Repeat("─", 114))
+
+	if !autoYes {
+		fmt.Printf("%sChế độ xem trước an toàn (Dry-Run).%s Để thực sự dừng & vô hiệu hóa vĩnh viễn %d mục trên, hãy chạy:\n  %stm nuke %d --yes%s\n\n",
+			cYellow, cReset, len(scanResp.Items), cBold, port, cReset)
+		return 0
+	}
+
+	ids := make([]string, 0, len(scanResp.Items))
+	for _, it := range scanResp.Items {
+		ids = append(ids, it.ID)
+	}
+	var execResp struct {
+		Results []eradicate.ActionResult `json:"results"`
+	}
+	if err := daemonJSON(baseURL, http.MethodPost, "/api/eradicate/execute", map[string]any{
+		"ids":                  ids,
+		"target":               tq,
+		"removeSavedProjectId": targetEntry.SavedProjectID,
+	}, &execResp, 15*time.Second); err != nil {
+		fmt.Fprintf(os.Stderr, "%sLỗi thực thi triệt tiêu:%s %v\n", cRed, cReset, err)
+		return 1
+	}
+
+	for _, r := range execResp.Results {
+		if r.Success {
+			fmt.Printf("  %s[OK]%s %s — %s\n", cGreen, cReset, r.Name, r.Message)
+		} else {
+			fmt.Printf("  %s[LỖI]%s %s — %s\n", cRed, cReset, r.Name, r.Message)
+		}
+	}
+	fmt.Println()
+	return 0
+}
+
 func getSnapshotFast(st *store.Store, baseURL string) (server.SystemSnapshot, error) {
 	if isDaemonHealthy(baseURL) {
 		return fetchDaemonSnapshot(baseURL)
@@ -675,14 +932,17 @@ Web Dashboard: %s
 
 %sCác lệnh chính:%s
   tm                         Khởi chạy daemon nền (nếu chưa bật) và mở Web Dashboard
-  tm ls [--all]              Hiển thị bảng Port đang chạy ↔ Thư mục dự án ↔ Public Tunnel
+  tm ls [--all] [--sort name] Hiển thị bảng Port ↔ Thư mục dự án ↔ Public Tunnel
   tm share <port>            Tạo nhanh Quick Tunnel (*.trycloudflare.com) cho port
   tm unshare <port>          Tắt Quick Tunnel của port
-  tm kill <port> [--pid N]   Dừng sạch cây tiến trình đang giữ port
+  tm kill <port> [--pid N]   Dừng tiến trình đang giữ port
+  tm nuke <port> [--yes]     Quét & triệt tiêu tận gốc dự án (Watchdog cha + Task Scheduler + Startup + Port)
+  tm startup                 Liệt kê toàn bộ Startup scripts, Scheduled Tasks & Watchdog ngầm trên máy
   tm route ls                Xem toàn bộ domain Zero Trust & Quick Tunnel đang hoạt động
   tm route add <host> <port> Trỏ domain Zero Trust mới (tự tạo CNAME DNS)
   tm route rm <host>         Xóa domain Zero Trust
   tm project <ls|start|stop|logs> Quản lý các dự án đã lưu
+  tm telegram <setup|test|on|off> Cảnh báo trùng Port / lỗi 502 về Bot Telegram
   tm daemon <start|stop|status|autostart on|off> Quản lý tiến trình nền
 `, cBold, cOrange, cReset, baseURL, cBold, cReset)
 }

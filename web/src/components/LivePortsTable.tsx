@@ -1,6 +1,9 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   BookmarkCheck,
   BookmarkPlus,
   Check,
@@ -13,6 +16,7 @@ import {
   Loader2,
   Power,
   QrCode,
+  ShieldOff,
   Terminal,
   XCircle,
 } from 'lucide-react';
@@ -26,11 +30,14 @@ interface LivePortsTableProps {
   onAssignDomain: (entry: PortEntry) => void;
   onPinProject: (entry: PortEntry) => void;
   onKillPort: (entry: PortEntry) => void;
+  onEradicateProject: (entry: PortEntry) => void;
   onOpenOS: (action: 'explorer' | 'vscode' | 'terminal', path: string) => void;
   onShowQR: (url: string, title: string) => void;
 }
 
 type FilterMode = 'dev' | 'tunneled' | 'conflicts' | 'database' | 'all';
+type SortField = 'port' | 'projectName' | 'workingDir' | 'memoryBytes';
+type SortDirection = 'asc' | 'desc';
 
 function formatMemory(bytes: number): string {
   if (!bytes) return '—';
@@ -71,11 +78,39 @@ export const LivePortsTable: React.FC<LivePortsTableProps> = ({
   onAssignDomain,
   onPinProject,
   onKillPort,
+  onEradicateProject,
   onOpenOS,
   onShowQR,
 }) => {
   const [filter, setFilter] = useState<FilterMode>('dev');
+  const [sortField, setSortField] = useState<SortField>('port');
+  const [sortDir, setSortDir] = useState<SortDirection>('asc');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  const toggleSort = (field: SortField) => {
+    if (sortField === field) {
+      setSortDir((prev) => (prev === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setSortField(field);
+      setSortDir(field === 'memoryBytes' ? 'desc' : 'asc');
+    }
+  };
+
+  const renderSortIcon = (field: SortField) => {
+    if (sortField !== field) {
+      return <ArrowUpDown className="w-3.5 h-3.5 opacity-45" aria-hidden="true" />;
+    }
+    return sortDir === 'asc' ? (
+      <ArrowUp className="w-3.5 h-3.5 text-orange-400" aria-hidden="true" />
+    ) : (
+      <ArrowDown className="w-3.5 h-3.5 text-orange-400" aria-hidden="true" />
+    );
+  };
+
+  const getAriaSort = (field: SortField): 'ascending' | 'descending' | 'none' => {
+    if (sortField !== field) return 'none';
+    return sortDir === 'asc' ? 'ascending' : 'descending';
+  };
 
   const copyText = (key: string, value: string) => {
     navigator.clipboard.writeText(value);
@@ -98,6 +133,39 @@ export const LivePortsTable: React.FC<LivePortsTableProps> = ({
     }
   });
 
+  const sorted = useMemo(() => {
+    const arr = [...filtered];
+    arr.sort((a, b) => {
+      let cmp = 0;
+      switch (sortField) {
+        case 'projectName':
+          cmp = a.projectName.localeCompare(b.projectName, 'vi', {
+            sensitivity: 'base',
+            numeric: true,
+          });
+          break;
+        case 'workingDir':
+          cmp = (a.workingDir || '').localeCompare(b.workingDir || '', 'vi', {
+            sensitivity: 'base',
+            numeric: true,
+          });
+          break;
+        case 'memoryBytes':
+          cmp = a.memoryBytes - b.memoryBytes;
+          break;
+        case 'port':
+        default:
+          cmp = a.port - b.port;
+          break;
+      }
+      if (cmp === 0) {
+        cmp = a.port - b.port || a.pid - b.pid;
+      }
+      return sortDir === 'asc' ? cmp : -cmp;
+    });
+    return arr;
+  }, [filtered, sortField, sortDir]);
+
   const counts = {
     dev: ports.filter((p) => p.category === 'dev').length,
     tunneled: ports.filter((p) => p.tunnels.length > 0).length,
@@ -116,7 +184,7 @@ export const LivePortsTable: React.FC<LivePortsTableProps> = ({
 
   return (
     <div className="space-y-3">
-      {/* Filter pills */}
+      {/* Filter pills & quick sort */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="Bộ lọc loại port">
           {filterButtons.map((fb) => {
@@ -148,6 +216,34 @@ export const LivePortsTable: React.FC<LivePortsTableProps> = ({
             );
           })}
         </div>
+
+        <div className="flex items-center gap-1.5 text-xs">
+          <span className="text-slate-400 hidden sm:inline">Sắp xếp:</span>
+          <button
+            type="button"
+            onClick={() => toggleSort('projectName')}
+            className={`cursor-pointer inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border transition-colors ${
+              sortField === 'projectName'
+                ? 'bg-slate-800 text-orange-300 border-orange-500/40 font-semibold'
+                : 'bg-[#1B2336] text-slate-300 border-slate-800 hover:bg-slate-800'
+            }`}
+          >
+            <span>Tên Dự Án</span>
+            {renderSortIcon('projectName')}
+          </button>
+          <button
+            type="button"
+            onClick={() => toggleSort('port')}
+            className={`cursor-pointer inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border transition-colors ${
+              sortField === 'port'
+                ? 'bg-slate-800 text-orange-300 border-orange-500/40 font-semibold'
+                : 'bg-[#1B2336] text-slate-300 border-slate-800 hover:bg-slate-800'
+            }`}
+          >
+            <span>Port</span>
+            {renderSortIcon('port')}
+          </button>
+        </div>
       </div>
 
       {/* Main table */}
@@ -156,23 +252,59 @@ export const LivePortsTable: React.FC<LivePortsTableProps> = ({
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="border-b border-slate-800 bg-slate-900/70 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                <th className="py-3 px-4 w-28">Port</th>
-                <th className="py-3 px-4 min-w-[210px]">Dự án &amp; Công nghệ</th>
-                <th className="py-3 px-4 min-w-[320px]">Thư mục Dự án (Working Dir)</th>
-                <th className="py-3 px-4 w-36">Tiến trình</th>
+                <th className="py-3 px-4 w-28" aria-sort={getAriaSort('port')}>
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('port')}
+                    className="cursor-pointer inline-flex items-center gap-1 hover:text-slate-100 transition-colors uppercase tracking-wider"
+                  >
+                    <span>Port</span>
+                    {renderSortIcon('port')}
+                  </button>
+                </th>
+                <th className="py-3 px-4 min-w-[210px]" aria-sort={getAriaSort('projectName')}>
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('projectName')}
+                    className="cursor-pointer inline-flex items-center gap-1 hover:text-slate-100 transition-colors uppercase tracking-wider"
+                  >
+                    <span>Dự án &amp; Công nghệ</span>
+                    {renderSortIcon('projectName')}
+                  </button>
+                </th>
+                <th className="py-3 px-4 min-w-[320px]" aria-sort={getAriaSort('workingDir')}>
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('workingDir')}
+                    className="cursor-pointer inline-flex items-center gap-1 hover:text-slate-100 transition-colors uppercase tracking-wider"
+                  >
+                    <span>Thư mục Dự án (Working Dir)</span>
+                    {renderSortIcon('workingDir')}
+                  </button>
+                </th>
+                <th className="py-3 px-4 w-36" aria-sort={getAriaSort('memoryBytes')}>
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('memoryBytes')}
+                    className="cursor-pointer inline-flex items-center gap-1 hover:text-slate-100 transition-colors uppercase tracking-wider"
+                  >
+                    <span>Tiến trình</span>
+                    {renderSortIcon('memoryBytes')}
+                  </button>
+                </th>
                 <th className="py-3 px-4 min-w-[270px]">Cloudflare Public Tunnel</th>
                 <th className="py-3 px-4 text-right w-36">Thao tác</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/80 text-sm">
-              {filtered.length === 0 ? (
+              {sorted.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="py-12 text-center text-slate-400">
                     Không có port nào khớp với bộ lọc hiện tại.
                   </td>
                 </tr>
               ) : (
-                filtered.map((entry) => {
+                sorted.map((entry) => {
                   const hasQuick = entry.tunnels.some((t) => t.kind === 'quick');
                   const isBusy = busyPort === entry.port;
                   const uptime = formatUptime(entry.startedAt);
@@ -453,15 +585,27 @@ export const LivePortsTable: React.FC<LivePortsTableProps> = ({
                           )}
 
                           {entry.pid > 4 && (
-                            <button
-                              type="button"
-                              onClick={() => onKillPort(entry)}
-                              title={`Dừng tiến trình PID ${entry.pid} trên port ${entry.port}`}
-                              aria-label={`Dừng port ${entry.port} PID ${entry.pid}`}
-                              className="cursor-pointer p-2 rounded-lg bg-red-500/10 hover:bg-red-500/25 text-red-400 border border-red-500/30 transition-colors"
-                            >
-                              <Power className="w-4 h-4" aria-hidden="true" />
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => onEradicateProject(entry)}
+                                title="Quét & Triệt tiêu tận gốc (Diệt cả Watchdog cha, Task Scheduler & Windows Startup để không tự chạy lại)"
+                                aria-label={`Triệt tiêu tận gốc dự án trên port ${entry.port}`}
+                                className="cursor-pointer p-2 rounded-lg bg-amber-500/15 hover:bg-red-500/25 text-amber-300 hover:text-red-300 border border-amber-500/30 transition-colors"
+                              >
+                                <ShieldOff className="w-4 h-4" aria-hidden="true" />
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => onKillPort(entry)}
+                                title={`Dừng tạm thời tiến trình PID ${entry.pid} trên port ${entry.port}`}
+                                aria-label={`Dừng port ${entry.port} PID ${entry.pid}`}
+                                className="cursor-pointer p-2 rounded-lg bg-red-500/10 hover:bg-red-500/25 text-red-400 border border-red-500/30 transition-colors"
+                              >
+                                <Power className="w-4 h-4" aria-hidden="true" />
+                              </button>
+                            </>
                           )}
                         </div>
                       </td>

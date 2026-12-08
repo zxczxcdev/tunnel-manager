@@ -2,6 +2,7 @@ import React from 'react';
 import {
   Activity,
   AlertTriangle,
+  Bell,
   CloudOff,
   Globe,
   RefreshCw,
@@ -10,11 +11,12 @@ import {
   Settings,
   ShieldCheck,
 } from 'lucide-react';
-import type { ConnectorInstance, SnapshotStats } from '../types';
+import type { ConnectorInstance, SafeTelegramView, SnapshotStats } from '../types';
 
 interface HeaderStatsProps {
   stats: SnapshotStats;
   connectors: ConnectorInstance[];
+  telegram?: SafeTelegramView;
   connectedSSE: boolean;
   lastUpdated: string;
   searchQuery: string;
@@ -27,6 +29,7 @@ interface HeaderStatsProps {
 export const HeaderStats: React.FC<HeaderStatsProps> = ({
   stats,
   connectors,
+  telegram,
   connectedSSE,
   lastUpdated,
   searchQuery,
@@ -102,9 +105,21 @@ export const HeaderStats: React.FC<HeaderStatsProps> = ({
             <button
               type="button"
               onClick={onOpenSettings}
+              title={
+                telegram?.enabled
+                  ? 'Cài đặt (Cảnh báo Telegram đang BẬT)'
+                  : 'Cài đặt Hệ thống & Bot Telegram'
+              }
               className="cursor-pointer inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-200 text-sm font-medium border border-slate-700 transition-colors focus:outline-none focus:ring-2 focus:ring-orange-500"
             >
-              <Settings className="w-4 h-4" aria-hidden="true" />
+              {telegram?.enabled ? (
+                <Bell
+                  className={`w-4 h-4 ${telegram.lastAlertError ? 'text-red-400' : 'text-emerald-400'}`}
+                  aria-hidden="true"
+                />
+              ) : (
+                <Settings className="w-4 h-4" aria-hidden="true" />
+              )}
               <span className="hidden sm:inline">Cài đặt</span>
             </button>
           </div>

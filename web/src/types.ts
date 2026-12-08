@@ -96,6 +96,17 @@ export interface EnrichedRoute {
   stack?: string;
 }
 
+export interface SafeTelegramView {
+  enabled: boolean;
+  hasBotToken: boolean;
+  chatId?: string;
+  alertOnPortConflict: boolean;
+  alertOnOfflineOrigin: boolean;
+  alertOnRecovery: boolean;
+  lastAlertAt?: string;
+  lastAlertError?: string;
+}
+
 export interface SafeSettingsView {
   daemonPort: number;
   hasApiToken: boolean;
@@ -105,6 +116,7 @@ export interface SafeSettingsView {
   tunnelName?: string;
   defaultZone?: string;
   autostartEnabled: boolean;
+  telegram: SafeTelegramView;
 }
 
 export interface SnapshotStats {
@@ -144,3 +156,44 @@ export interface LogLine {
   ts: string;
   text: string;
 }
+
+export type MechanismKind =
+  | 'watchdog_process'
+  | 'target_process'
+  | 'startup_file'
+  | 'scheduled_task'
+  | 'registry_run';
+
+export interface PersistenceItem {
+  id: string;
+  kind: MechanismKind;
+  name: string;
+  location: string;
+  command: string;
+  detail?: string;
+  pid?: number;
+  taskFull?: string;
+  filePath?: string;
+  regHive?: string;
+  regValue?: string;
+  matchReason?: string;
+  actionLabel: string;
+}
+
+export interface TargetQuery {
+  port: number;
+  pid: number;
+  workingDir: string;
+  projectRoot: string;
+  projectName: string;
+  hostnames?: string[];
+}
+
+export interface EradicateActionResult {
+  id: string;
+  name: string;
+  success: boolean;
+  needsAdmin?: boolean;
+  message: string;
+}
+

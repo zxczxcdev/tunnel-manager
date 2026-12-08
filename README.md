@@ -19,6 +19,8 @@ When running a dozen microservices, frontend/backend dev servers, and `cloudflar
 3. **Multi-PID Port Conflict Detection**: Highlights ports where two different projects listen on `127.0.0.1` vs `0.0.0.0` simultaneously.
 4. **1-Click Quick Tunnels & Zero Trust Subdomain Provisioning**: Spin up `*.trycloudflare.com` links (with instant QR codes for mobile testing) or connect a Cloudflare API Token (encrypted at rest via **Windows DPAPI**) to add/remove Zero Trust subdomains + `CNAME` DNS records right from the UI or CLI.
 5. **Saved Projects & Clean Process Tree Termination**: Pin any running port as a Saved Project, scan entire workspace directories, stream realtime console logs over SSE, and terminate entire process trees cleanly via **Windows Job Objects** (zero orphaned `node.exe` / `python.exe` processes).
+6. **24/7 Telegram Bot Alerting**: Automatic edge-triggered notifications (with anti-flap & recovery messages) sent to your Telegram Bot whenever a **Multi-PID Port Conflict** or **502 Offline Origin** is detected — Bot Token encrypted via Windows DPAPI.
+7. **Deep Auto-Start Scanner & Permanent Eradicator (`tm nuke` & `tm startup`)**: Traces and disables every hidden resurrection mechanism keeping abandoned projects alive — **Parent Watchdog loops** (`.cmd`, `.ps1`, `pythonw supervisor.py`), **Windows Startup Folder** (`.vbs`, `.lnk`, `.bat` — safely quarantined to `~/.tunnel-manager/quarantine/`), **Windows Task Scheduler**, and **Registry `Run`** keys — executed in strict anti-respawn order.
 
 ---
 
@@ -49,6 +51,7 @@ tm
 
 # Instant terminal table: PORT | PROJECT & STACK | PROJECT DIRECTORY | PID/RAM | PUBLIC TUNNEL
 tm ls
+tm ls --sort name    # Sort alphabetically by project name
 tm ls --all          # Include Databases & Windows System ports
 
 # Create or stop a Quick Tunnel (*.trycloudflare.com) for any port
@@ -69,6 +72,17 @@ tm project logs my-webapp
 
 # Cleanly kill the entire process tree holding a port (supports --pid for conflicting ports)
 tm kill 8000 --pid 6004
+
+# Deep-scan & permanently eradicate auto-restarting projects (Watchdogs + Task Scheduler + Startup + Registry)
+tm startup                 # Audit all custom Startup scripts, Scheduled Tasks & background Watchdogs
+tm nuke 8001               # Safe dry-run X-ray showing every mechanism resurrecting port 8001
+tm nuke 8001 --yes         # Permanently disable tasks, quarantine Startup scripts & kill watchdogs first
+
+# Telegram Bot alerts for Port Conflicts & 502 Offline Origins
+tm telegram setup <bot_token> <chat_id>
+tm telegram test
+tm telegram on
+tm telegram off
 
 # Daemon & Windows Startup control
 tm daemon status

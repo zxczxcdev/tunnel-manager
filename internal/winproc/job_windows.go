@@ -57,11 +57,70 @@ func (j *JobObject) TerminateAndClose() error {
 	return windows.CloseHandle(h)
 }
 
+const stillActiveExitCode = 259
+
+// IsProcessAlive returns true only if the PID currently exists in the kernel AND has not exited yet.
+func IsProcessAlive(pid uint32) bool {
+	if pid <= 4 {
+		return true
+	}
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		// If limited query itself is denied, check toolhelp snapshot to see if PID still exists.
+		if err == windows.ERROR_ACCESS_DENIED {
+			snap := SnapshotAllProcesses()
+			_, exists := snap[pid]
+			return exists
+		}
+		return false
+	}
+	defer windows.CloseHandle(h)
+
+	var exitCode uint32
+	if err := windows.GetExitCodeProcess(h, &exitCode); err != nil {
+		return false
+	}
+	return exitCode == stillActiveExitCode
+}
+
+// terminateSinglePID terminates one PID and treats already-exited processes as success
+// (Windows returns ERROR_INVALID_PARAMETER or ERROR_ACCESS_DENIED when TerminateProcess races with process exit).
+func terminateSinglePID(pid uint32) error {
+	if !IsProcessAlive(pid) {
+		return nil
+	}
+	h, err := windows.OpenProcess(windows.PROCESS_TERMINATE, false, pid)
+	if err != nil {
+		if !IsProcessAlive(pid) {
+			return nil
+		}
+		return err
+	}
+	termErr := windows.TerminateProcess(h, 1)
+	windows.CloseHandle(h)
+	if termErr != nil {
+		if !IsProcessAlive(pid) {
+			return nil
+		}
+		// Give kernel 40ms in case parent tree kill is finishing teardown concurrently.
+		for i := 0; i < 2; i++ {
+			if !IsProcessAlive(pid) {
+				return nil
+			}
+		}
+		return termErr
+	}
+	return nil
+}
+
 // KillProcessTree terminates a root PID and all of its descendant processes safely.
 func KillProcessTree(rootPID uint32) error {
 	selfPID := uint32(os.Getpid())
 	if rootPID <= 4 || rootPID == selfPID {
 		return fmt.Errorf("refusing to terminate protected PID %d", rootPID)
+	}
+	if !IsProcessAlive(rootPID) {
+		return nil
 	}
 
 	snap := SnapshotAllProcesses()
@@ -88,29 +147,67 @@ func KillProcessTree(rootPID uint32) error {
 	}
 	collect(rootPID)
 
-	var firstErr error
-	killedAny := false
+	var rootErr error
 	for _, pid := range order {
 		if pid == selfPID || pid <= 4 {
 			continue
 		}
-		h, err := windows.OpenProcess(windows.PROCESS_TERMINATE, false, pid)
-		if err != nil {
-			if pid == rootPID {
-				firstErr = err
-			}
-			continue
-		}
-		err = windows.TerminateProcess(h, 1)
-		windows.CloseHandle(h)
-		if err == nil {
-			killedAny = true
-		} else if pid == rootPID && firstErr == nil {
-			firstErr = err
+		if err := terminateSinglePID(pid); err != nil && pid == rootPID {
+			rootErr = err
 		}
 	}
-	if !killedAny && firstErr != nil {
-		return firstErr
+	if rootErr != nil && IsProcessAlive(rootPID) {
+		return rootErr
+	}
+	return nil
+}
+
+// KillSupervisorFirstTree terminates the root watchdog/supervisor PID FIRST so it cannot
+// respawn children during teardown, and then terminates all descendant processes.
+func KillSupervisorFirstTree(rootPID uint32) error {
+	selfPID := uint32(os.Getpid())
+	if rootPID <= 4 || rootPID == selfPID {
+		return fmt.Errorf("refusing to terminate protected PID %d", rootPID)
+	}
+	if !IsProcessAlive(rootPID) {
+		return nil
+	}
+
+	snap := SnapshotAllProcesses()
+	childrenMap := make(map[uint32][]uint32)
+	for pid, entry := range snap {
+		if pid <= 4 || pid == selfPID {
+			continue
+		}
+		childrenMap[entry.ParentPID] = append(childrenMap[entry.ParentPID], pid)
+	}
+
+	var preOrder []uint32
+	visited := make(map[uint32]bool)
+	var collect func(uint32)
+	collect = func(id uint32) {
+		if visited[id] {
+			return
+		}
+		visited[id] = true
+		preOrder = append(preOrder, id)
+		for _, child := range childrenMap[id] {
+			collect(child)
+		}
+	}
+	collect(rootPID)
+
+	var rootErr error
+	for _, pid := range preOrder {
+		if pid == selfPID || pid <= 4 {
+			continue
+		}
+		if err := terminateSinglePID(pid); err != nil && pid == rootPID {
+			rootErr = err
+		}
+	}
+	if rootErr != nil && IsProcessAlive(rootPID) {
+		return rootErr
 	}
 	return nil
 }

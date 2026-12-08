@@ -1,5 +1,8 @@
-import React from 'react';
+import React, { useMemo, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   CheckCircle2,
   CloudOff,
   ExternalLink,
@@ -43,6 +46,47 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
   const ztRoutes = routes.filter((r) => r.kind === 'zerotrust');
   const quickRoutes = routes.filter((r) => r.kind === 'quick');
   const ztConn = connectors.find((c) => c.kind === 'zerotrust');
+
+  const [sortField, setSortField] = useState<'port' | 'projectName' | 'hostname'>('port');
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
+
+  const toggleSort = (f: 'port' | 'projectName' | 'hostname') => {
+    if (sortField === f) {
+      setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setSortField(f);
+      setSortDir('asc');
+    }
+  };
+
+  const renderSortIcon = (f: 'port' | 'projectName' | 'hostname') => {
+    if (sortField !== f) return <ArrowUpDown className="w-3.5 h-3.5 opacity-45" aria-hidden="true" />;
+    return sortDir === 'asc' ? (
+      <ArrowUp className="w-3.5 h-3.5 text-orange-400" aria-hidden="true" />
+    ) : (
+      <ArrowDown className="w-3.5 h-3.5 text-orange-400" aria-hidden="true" />
+    );
+  };
+
+  const sortedZtRoutes = useMemo(() => {
+    const arr = [...ztRoutes];
+    arr.sort((a, b) => {
+      let cmp = 0;
+      if (sortField === 'projectName') {
+        cmp = (a.projectName || '').localeCompare(b.projectName || '', 'vi', {
+          sensitivity: 'base',
+          numeric: true,
+        });
+      } else if (sortField === 'hostname') {
+        cmp = a.hostname.localeCompare(b.hostname, 'vi', { sensitivity: 'base' });
+      } else {
+        cmp = a.targetPort - b.targetPort;
+      }
+      if (cmp === 0) cmp = a.targetPort - b.targetPort;
+      return sortDir === 'asc' ? cmp : -cmp;
+    });
+    return arr;
+  }, [ztRoutes, sortField, sortDir]);
 
   return (
     <div className="space-y-6">
@@ -92,22 +136,49 @@ export const TunnelsView: React.FC<TunnelsViewProps> = ({
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="border-b border-slate-800 text-[11px] font-semibold uppercase tracking-wider text-slate-400 bg-slate-900/30">
-                <th className="py-2.5 px-4">Public Domain &amp; Path</th>
-                <th className="py-2.5 px-4">Local Service</th>
+                <th className="py-2.5 px-4">
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('hostname')}
+                    className="cursor-pointer inline-flex items-center gap-1 hover:text-slate-100 uppercase tracking-wider"
+                  >
+                    <span>Public Domain &amp; Path</span>
+                    {renderSortIcon('hostname')}
+                  </button>
+                </th>
+                <th className="py-2.5 px-4">
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('port')}
+                    className="cursor-pointer inline-flex items-center gap-1 hover:text-slate-100 uppercase tracking-wider"
+                  >
+                    <span>Local Service</span>
+                    {renderSortIcon('port')}
+                  </button>
+                </th>
                 <th className="py-2.5 px-4">Trạng thái Origin</th>
-                <th className="py-2.5 px-4">Dự án &amp; Thư mục đang chạy</th>
+                <th className="py-2.5 px-4">
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('projectName')}
+                    className="cursor-pointer inline-flex items-center gap-1 hover:text-slate-100 uppercase tracking-wider"
+                  >
+                    <span>Dự án &amp; Thư mục đang chạy</span>
+                    {renderSortIcon('projectName')}
+                  </button>
+                </th>
                 <th className="py-2.5 px-4 text-right">Thao tác</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/80 text-sm">
-              {ztRoutes.length === 0 ? (
+              {sortedZtRoutes.length === 0 ? (
                 <tr>
                   <td colSpan={5} className="py-8 text-center text-slate-400 text-xs">
                     Không có route Zero Trust nào đang hoạt động.
                   </td>
                 </tr>
               ) : (
-                ztRoutes.map((r) => (
+                sortedZtRoutes.map((r) => (
                   <tr key={r.id} className="hover:bg-slate-800/40">
                     <td className="py-3 px-4">
                       <div className="flex items-center gap-2">

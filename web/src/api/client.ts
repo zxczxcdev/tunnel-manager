@@ -1,7 +1,10 @@
 import type {
   DiscoverySummary,
+  EradicateActionResult,
+  PersistenceItem,
   SavedProject,
   SystemSnapshot,
+  TargetQuery,
   WorkspaceCandidate,
 } from '../types';
 
@@ -124,5 +127,43 @@ export const api = {
     request<{ ok: boolean; enabled: boolean }>('/api/settings/autostart', {
       method: 'POST',
       body: JSON.stringify({ enabled }),
+    }),
+
+  saveTelegramSettings: (payload: {
+    enabled: boolean;
+    botToken?: string;
+    chatId: string;
+    alertOnPortConflict: boolean;
+    alertOnOfflineOrigin: boolean;
+    alertOnRecovery: boolean;
+  }) =>
+    request<{ ok: boolean }>('/api/settings/telegram', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  testTelegram: (payload: { botToken?: string; chatId?: string }) =>
+    request<{ ok: boolean }>('/api/settings/telegram/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  listAllPersistence: () => request<PersistenceItem[]>('/api/eradicate/all'),
+
+  scanTargetPersistence: (query: TargetQuery) =>
+    request<{ items: PersistenceItem[] }>('/api/eradicate/scan', {
+      method: 'POST',
+      body: JSON.stringify(query),
+    }),
+
+  executeEradicate: (payload: {
+    ids: string[];
+    target?: TargetQuery;
+    removeSavedProjectId?: string;
+    elevate?: boolean;
+  }) =>
+    request<{ results: EradicateActionResult[] }>('/api/eradicate/execute', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 };

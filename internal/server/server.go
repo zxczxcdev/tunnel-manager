@@ -19,7 +19,9 @@ import (
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 
+	"tunnel-manager/internal/alert"
 	"tunnel-manager/internal/cloudflare"
+	"tunnel-manager/internal/eradicate"
 	"tunnel-manager/internal/project"
 	"tunnel-manager/internal/store"
 	"tunnel-manager/internal/supervisor"
@@ -43,15 +45,27 @@ type SnapshotStats struct {
 	OfflineRoutes int `json:"offlineRoutes"`
 }
 
+type SafeTelegramView struct {
+	Enabled              bool       `json:"enabled"`
+	HasBotToken          bool       `json:"hasBotToken"`
+	ChatID               string     `json:"chatId,omitempty"`
+	AlertOnPortConflict  bool       `json:"alertOnPortConflict"`
+	AlertOnOfflineOrigin bool       `json:"alertOnOfflineOrigin"`
+	AlertOnRecovery      bool       `json:"alertOnRecovery"`
+	LastAlertAt          *time.Time `json:"lastAlertAt,omitempty"`
+	LastAlertError       string     `json:"lastAlertError,omitempty"`
+}
+
 type SafeSettingsView struct {
-	DaemonPort       int    `json:"daemonPort"`
-	HasAPIToken      bool   `json:"hasApiToken"`
-	AccountID        string `json:"accountId,omitempty"`
-	AccountName      string `json:"accountName,omitempty"`
-	TunnelID         string `json:"tunnelId,omitempty"`
-	TunnelName       string `json:"tunnelName,omitempty"`
-	DefaultZone      string `json:"defaultZone,omitempty"`
-	AutostartEnabled bool   `json:"autostartEnabled"`
+	DaemonPort       int              `json:"daemonPort"`
+	HasAPIToken      bool             `json:"hasApiToken"`
+	AccountID        string           `json:"accountId,omitempty"`
+	AccountName      string           `json:"accountName,omitempty"`
+	TunnelID         string           `json:"tunnelId,omitempty"`
+	TunnelName       string           `json:"tunnelName,omitempty"`
+	DefaultZone      string           `json:"defaultZone,omitempty"`
+	AutostartEnabled bool             `json:"autostartEnabled"`
+	Telegram         SafeTelegramView `json:"telegram"`
 }
 
 type SystemSnapshot struct {
@@ -70,6 +84,7 @@ type DaemonServer struct {
 	quick      *cloudflare.QuickTunnelManager
 	zt         *cloudflare.ZeroTrustClient
 	sup        *supervisor.Supervisor
+	alerter    *alert.TelegramAlerter
 	httpServer *http.Server
 
 	sseMu      sync.Mutex
@@ -84,6 +99,7 @@ func NewDaemonServer(st *store.Store) *DaemonServer {
 		store:      st,
 		logs:       supervisor.NewLogHub(st.LogsDir()),
 		zt:         cloudflare.NewZeroTrustClient(),
+		alerter:    alert.NewTelegramAlerter(st),
 		sseClients: make(map[chan []byte]struct{}),
 		refreshCh:  make(chan struct{}, 1),
 		stopCh:     make(chan struct{}),
@@ -156,7 +172,9 @@ func (d *DaemonServer) BuildSnapshot(ctx context.Context) SystemSnapshot {
 		}
 	}
 
-	return SystemSnapshot{
+	lastAlertAt, lastAlertErr := d.alerter.Status()
+
+	snap := SystemSnapshot{
 		GeneratedAt: time.Now(),
 		Ports:       ports,
 		Projects:    projStatuses,
@@ -171,6 +189,16 @@ func (d *DaemonServer) BuildSnapshot(ctx context.Context) SystemSnapshot {
 			TunnelName:       cfg.Cloudflare.TunnelName,
 			DefaultZone:      cfg.Cloudflare.DefaultZone,
 			AutostartEnabled: isAutostartEnabled(),
+			Telegram: SafeTelegramView{
+				Enabled:              cfg.Telegram.Enabled,
+				HasBotToken:          d.store.HasTelegramBotToken(),
+				ChatID:               cfg.Telegram.ChatID,
+				AlertOnPortConflict:  cfg.Telegram.AlertOnPortConflict,
+				AlertOnOfflineOrigin: cfg.Telegram.AlertOnOfflineOrigin,
+				AlertOnRecovery:      cfg.Telegram.AlertOnRecovery,
+				LastAlertAt:          lastAlertAt,
+				LastAlertError:       lastAlertErr,
+			},
 		},
 		Stats: SnapshotStats{
 			DevPorts:      devPorts,
@@ -179,6 +207,35 @@ func (d *DaemonServer) BuildSnapshot(ctx context.Context) SystemSnapshot {
 			OfflineRoutes: offlineRoutes,
 		},
 	}
+
+	if cfg.Telegram.Enabled {
+		routeItems := make([]alert.RouteAlertItem, 0, len(enrichedRoutes))
+		for _, r := range enrichedRoutes {
+			routeItems = append(routeItems, alert.RouteAlertItem{
+				Kind:         r.Kind,
+				Hostname:     r.Hostname,
+				Path:         r.Path,
+				PublicURL:    r.PublicURL,
+				TargetPort:   r.TargetPort,
+				OriginOnline: r.OriginOnline,
+				Status:       r.Status,
+				ProjectName:  r.ProjectName,
+				WorkingDir:   r.WorkingDir,
+			})
+		}
+		evalIn := alert.EvalInput{
+			Ports:    ports,
+			Routes:   routeItems,
+			Projects: cfg.Projects,
+		}
+		go func() {
+			evalCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			d.alerter.Evaluate(evalCtx, evalIn)
+		}()
+	}
+
+	return snap
 }
 
 func (d *DaemonServer) Handler() http.Handler {
@@ -199,8 +256,14 @@ func (d *DaemonServer) Handler() http.Handler {
 	mux.HandleFunc("/api/projects/start", d.handleProjectStart)
 	mux.HandleFunc("/api/projects/stop", d.handleProjectStop)
 
+	mux.HandleFunc("/api/eradicate/all", d.handleEradicateAll)
+	mux.HandleFunc("/api/eradicate/scan", d.handleEradicateScan)
+	mux.HandleFunc("/api/eradicate/execute", d.handleEradicateExecute)
+
 	mux.HandleFunc("/api/logs", d.handleLogs)
 	mux.HandleFunc("/api/settings/cloudflare", d.handleCloudflareSettings)
+	mux.HandleFunc("/api/settings/telegram", d.handleTelegramSettings)
+	mux.HandleFunc("/api/settings/telegram/test", d.handleTelegramTest)
 	mux.HandleFunc("/api/settings/autostart", d.handleAutostartSettings)
 	mux.HandleFunc("/api/daemon/shutdown", d.handleShutdown)
 
@@ -257,13 +320,20 @@ func (d *DaemonServer) broadcastIfSubscribed() {
 	d.sseMu.Lock()
 	count := len(d.sseClients)
 	d.sseMu.Unlock()
-	if count == 0 {
+
+	// Keep background scanning active even when no browser tab is open if Telegram alerting is enabled.
+	tgEnabled := d.store.GetConfig().Telegram.Enabled
+	if count == 0 && !tgEnabled {
 		return
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	snap := d.BuildSnapshot(ctx)
 	cancel()
+
+	if count == 0 {
+		return
+	}
 
 	raw, err := json.Marshal(snap)
 	if err != nil {
@@ -666,6 +736,97 @@ func (d *DaemonServer) handleProjectStop(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+func (d *DaemonServer) handleEradicateAll(w http.ResponseWriter, r *http.Request) {
+	items, err := eradicate.ScanAllMachinePersistence(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if items == nil {
+		items = []eradicate.PersistenceItem{}
+	}
+	writeJSON(w, http.StatusOK, items)
+}
+
+func (d *DaemonServer) handleEradicateScan(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var q eradicate.TargetQuery
+	if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	items, err := eradicate.ScanForTarget(r.Context(), q)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if items == nil {
+		items = []eradicate.PersistenceItem{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (d *DaemonServer) handleEradicateExecute(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		IDs                  []string               `json:"ids"`
+		Target               *eradicate.TargetQuery `json:"target,omitempty"`
+		RemoveSavedProjectID string                 `json:"removeSavedProjectId,omitempty"`
+		Elevate              bool                   `json:"elevate,omitempty"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	if len(req.IDs) == 0 && req.RemoveSavedProjectID == "" {
+		writeError(w, http.StatusBadRequest, "chưa chọn mục nào để triệt tiêu")
+		return
+	}
+
+	// Re-verify all requested IDs server-side against discovered persistence items!
+	allowed := make(map[string]eradicate.PersistenceItem)
+	if req.Target != nil {
+		tItems, _ := eradicate.ScanForTarget(r.Context(), *req.Target)
+		for _, it := range tItems {
+			allowed[it.ID] = it
+		}
+	}
+	allItems, _ := eradicate.ScanAllMachinePersistence(r.Context())
+	for _, it := range allItems {
+		if _, exists := allowed[it.ID]; !exists {
+			allowed[it.ID] = it
+		}
+	}
+
+	selected := make([]eradicate.PersistenceItem, 0, len(req.IDs))
+	for _, id := range req.IDs {
+		if it, ok := allowed[id]; ok {
+			selected = append(selected, it)
+		}
+	}
+
+	results := eradicate.ExecuteEradication(r.Context(), selected, d.store.BaseDir(), req.Elevate)
+	if req.RemoveSavedProjectID != "" {
+		_ = d.sup.StopProject(req.RemoveSavedProjectID, 0)
+		_ = d.store.DeleteProject(req.RemoveSavedProjectID)
+		results = append(results, eradicate.ActionResult{
+			ID:      "saved:" + req.RemoveSavedProjectID,
+			Name:    "Saved Project (" + req.RemoveSavedProjectID + ")",
+			Success: true,
+			Message: "Đã xóa khỏi danh sách Dự án đã lưu của Tunnel Manager",
+		})
+	}
+
+	d.TriggerRefresh()
+	writeJSON(w, http.StatusOK, map[string]any{"results": results})
+}
+
 func (d *DaemonServer) handleLogs(w http.ResponseWriter, r *http.Request) {
 	stream := strings.TrimSpace(r.URL.Query().Get("stream"))
 	if stream == "" {
@@ -740,6 +901,61 @@ func (d *DaemonServer) handleCloudflareSettings(w http.ResponseWriter, r *http.R
 		return
 	}
 	d.TriggerRefresh()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (d *DaemonServer) handleTelegramSettings(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		Enabled              bool    `json:"enabled"`
+		BotToken             *string `json:"botToken"`
+		ChatID               string  `json:"chatId"`
+		AlertOnPortConflict  bool    `json:"alertOnPortConflict"`
+		AlertOnOfflineOrigin bool    `json:"alertOnOfflineOrigin"`
+		AlertOnRecovery      bool    `json:"alertOnRecovery"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	if err := d.store.UpdateTelegram(store.UpdateTelegramInput{
+		Enabled:              req.Enabled,
+		BotToken:             req.BotToken,
+		ChatID:               req.ChatID,
+		AlertOnPortConflict:  req.AlertOnPortConflict,
+		AlertOnOfflineOrigin: req.AlertOnOfflineOrigin,
+		AlertOnRecovery:      req.AlertOnRecovery,
+	}); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	d.TriggerRefresh()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (d *DaemonServer) handleTelegramTest(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		BotToken string `json:"botToken"`
+		ChatID   string `json:"chatId"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+
+	snap := d.BuildSnapshot(r.Context())
+	summary := fmt.Sprintf(
+		"%d Dev Ports · %d Public Tunnels · %d Trùng Port · %d Lỗi 502",
+		snap.Stats.DevPorts, snap.Stats.ActiveTunnels, snap.Stats.ConflictPorts, snap.Stats.OfflineRoutes,
+	)
+	if err := d.alerter.SendTestMessage(r.Context(), req.BotToken, req.ChatID, summary); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

@@ -38,9 +38,19 @@ type CloudflareSettings struct {
 	DefaultZone       string `json:"defaultZone,omitempty"`
 }
 
+type TelegramSettings struct {
+	Enabled              bool   `json:"enabled"`
+	EncryptedBotToken    string `json:"encryptedBotToken,omitempty"`
+	ChatID               string `json:"chatId,omitempty"`
+	AlertOnPortConflict  bool   `json:"alertOnPortConflict"`
+	AlertOnOfflineOrigin bool   `json:"alertOnOfflineOrigin"`
+	AlertOnRecovery      bool   `json:"alertOnRecovery"`
+}
+
 type AppConfig struct {
 	DaemonPort int                `json:"daemonPort"`
 	Cloudflare CloudflareSettings `json:"cloudflare"`
+	Telegram   TelegramSettings   `json:"telegram"`
 	Projects   []SavedProject     `json:"projects"`
 }
 
@@ -75,7 +85,12 @@ func NewStore(baseDir string) (*Store, error) {
 		cfgPath: filepath.Join(baseDir, "config.json"),
 		cfg: AppConfig{
 			DaemonPort: DefaultDaemonPort,
-			Projects:   []SavedProject{},
+			Telegram: TelegramSettings{
+				AlertOnPortConflict:  true,
+				AlertOnOfflineOrigin: true,
+				AlertOnRecovery:      true,
+			},
+			Projects: []SavedProject{},
 		},
 	}
 	_ = s.load()
@@ -95,7 +110,14 @@ func (s *Store) load() error {
 	if err != nil {
 		return err
 	}
-	var loaded AppConfig
+	loaded := AppConfig{
+		DaemonPort: DefaultDaemonPort,
+		Telegram: TelegramSettings{
+			AlertOnPortConflict:  true,
+			AlertOnOfflineOrigin: true,
+			AlertOnRecovery:      true,
+		},
+	}
 	if err := json.Unmarshal(raw, &loaded); err != nil {
 		return err
 	}
@@ -184,6 +206,55 @@ func (s *Store) UpdateCloudflare(in UpdateCloudflareInput) error {
 		s.cfg.Cloudflare.TunnelName = strings.TrimSpace(in.TunnelName)
 	}
 	s.cfg.Cloudflare.DefaultZone = strings.TrimSpace(in.DefaultZone)
+	return s.saveLocked()
+}
+
+func (s *Store) HasTelegramBotToken() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return strings.TrimSpace(s.cfg.Telegram.EncryptedBotToken) != ""
+}
+
+func (s *Store) GetTelegramBotToken() (string, error) {
+	s.mu.RLock()
+	enc := s.cfg.Telegram.EncryptedBotToken
+	s.mu.RUnlock()
+	if strings.TrimSpace(enc) == "" {
+		return "", nil
+	}
+	return winproc.UnprotectSecret(enc)
+}
+
+type UpdateTelegramInput struct {
+	Enabled              bool
+	BotToken             *string
+	ChatID               string
+	AlertOnPortConflict  bool
+	AlertOnOfflineOrigin bool
+	AlertOnRecovery      bool
+}
+
+func (s *Store) UpdateTelegram(in UpdateTelegramInput) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.cfg.Telegram.Enabled = in.Enabled
+	if in.BotToken != nil {
+		trimmed := strings.TrimSpace(*in.BotToken)
+		if trimmed == "" {
+			s.cfg.Telegram.EncryptedBotToken = ""
+		} else {
+			enc, err := winproc.ProtectSecret(trimmed)
+			if err != nil {
+				return err
+			}
+			s.cfg.Telegram.EncryptedBotToken = enc
+		}
+	}
+	s.cfg.Telegram.ChatID = strings.TrimSpace(in.ChatID)
+	s.cfg.Telegram.AlertOnPortConflict = in.AlertOnPortConflict
+	s.cfg.Telegram.AlertOnOfflineOrigin = in.AlertOnOfflineOrigin
+	s.cfg.Telegram.AlertOnRecovery = in.AlertOnRecovery
 	return s.saveLocked()
 }
 
