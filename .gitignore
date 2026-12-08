@@ -1,0 +1,16 @@
+# Compiled binaries
+*.exe
+*.dll
+*.so
+*.dylib
+/tm
+
+# Frontend dependencies & build outputs
+web/node_modules/
+internal/server/dist/*
+!internal/server/dist/.gitkeep
+
+# Local environment & logs
+.env
+.env.*
+*.log

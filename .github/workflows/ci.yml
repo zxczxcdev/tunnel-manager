@@ -1,0 +1,36 @@
+name: Windows Build & Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+
+      - name: Run Go Unit Tests
+        run: go test ./internal/... -v -count=1
+
+      - name: Build Frontend Dashboard
+        working-directory: web
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+
+      - name: Build Single-Binary tm.exe
+        run: go build -ldflags="-s -w" -o tm.exe ./cmd/tm
